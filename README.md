@@ -23,6 +23,18 @@
   无法服务则 409，指出机型与语种，**旧版继续生效**。
 - **退回**：可把任一历史已发布版本重新设为生效版，同样对当前已启用机型做整批
   校验，避免退回把机型弄成无文案可用。
+- **固定页链接**：馆员把办事页链接印成二维码，换版后继续用这批牌子。链接在
+  领取时记住**当时的生效版与页名**；扫码时终端带机型与目标语种，沿用整套文案
+  的选语规则，返回**当前生效版**上的对应页、页序、文案与实际语种——页的去向
+  和文案始终取自同一个生效版。
+- **发布链与页去向**：每次发布把新版接在当时生效版之后（`parent_id`），并记录
+  旧页 → 新页的去向 `page_map`。馆员可随发布提交旧页去向（指定新页或停用）并
+  附**所据版号**：所据版号与生效版不符、或填了不存在的页，就拒绝发布，草稿与
+  生效版照留。未指定去向的旧页有同名页就沿用，找不到就停用。
+- **停用粘性**：沿同一发布链被停用的链接，即使后来出现同名页也保持停用。
+- **退回与另发新版**：退回不改发布链；退回后按目标版自己的发布链找页，再发新版
+  就从该版接续。链接的起始版本若不在当前生效版的发布链上，扫码提示无对应页。
+  旧库中没有发布链记录的版本各作独立起点（自动迁移，`parent_id` 为空）。
 - **并发**：启用与发布都在一个 SQLite `BEGIN IMMEDIATE` 事务内完成
   「读取现役机型 → 校验 → 写入」，并有进程内锁；因此不会出现“校验时没冲突、
   提交后冲突”的窗口。数据库中的部分唯一索引保证最多一个 `active` 发布版。
@@ -39,12 +51,52 @@
 | POST | `/api/releases` | 提交草稿，响应附带能力预览 |
 | PUT | `/api/releases/{id}` | 修改草稿（已发布版本不可改） |
 | POST | `/api/releases/preview` | 不落库试算一套文案能服务哪些机型/语种 |
-| POST | `/api/releases/{id}/publish` | 发布 |
+| POST | `/api/releases/{id}/publish` | 发布；body 可选，附所据版号与旧页去向 |
 | POST | `/api/releases/{id}/rollback` | 退回到某个已发布版本 |
-| GET | `/api/releases`、`/active`、`/{id}` | 查看发布版 |
+| GET | `/api/releases`、`/active`、`/{id}` | 查看发布版（含 `parent_id`、`page_map`） |
 | GET | `/api/kiosk/{key}/copy?language=fr` | 终端取整套文案与实际语种 |
+| POST | `/api/links` | 给生效版的某页领取固定链接（返回扫码路径） |
+| GET | `/api/links`、`/api/links/{id}` | 查看链接及其当前链上状态 |
+| GET | `/api/links/{id}/resolve?model=&language=` | 扫码解析：返回对应页与实际语种 |
 
-终端响应示例：
+发布时的可选 body：
+
+```json
+{
+  "base_release_id": 2,
+  "page_destinations": {
+    "visit": {"destination": "exhibit"},
+    "tickets": {"destination": null}
+  }
+}
+```
+
+`destination` 为新发布版中的页 key；`null` 表示停用该旧页。未列出的旧页按
+「同名沿用、找不到停用」自动处理。仅当提交 `page_destinations` 时才要求
+`base_release_id`，且它必须等于当前生效版。
+
+扫码响应示例：
+
+```json
+{
+  "link_id": 1,
+  "model": "kiosk-2024",
+  "release": 3,
+  "origin_release_id": 2,
+  "origin_page": "visit",
+  "page": "exhibit",
+  "page_index": 3,
+  "text": "今日展览，请按现场指引前往。",
+  "requested_language": "fr",
+  "language": "en",
+  "fallback_used": true
+}
+```
+
+链接停用（`retired`）或起始版本不在当前发布链上（`not_on_chain`）时返回 409，
+并在 `reason` 字段给出原因。
+
+终端整套文案响应示例：
 
 ```json
 {
@@ -93,6 +145,21 @@ python run.py        # COPY_DB_PATH 可覆盖数据库路径
    `{floor}`，会让已启用的老机型无文案；v2 继续生效，终端仍可取文案。
    先停用老机型再退回则会成功 —— 说明退回同样受整批校验保护。
 
+固定页链接（换版不换牌子）在 `/docs` 接着点（脚本 `demo/seed.py` 的 17–34 步）：
+
+9. `POST /api/links` 给生效版的 `visit` 页领链接，记下 `id` 与 `url_path`
+   （可直接编码成二维码）。
+10. `GET /api/links/{id}/resolve?model=kiosk-2024&language=fr` → 返回 `visit` 页，
+    选语规则与整套文案一致（fr 回退 en）。
+11. 提交把 `visit` 改名为 `exhibit` 的草稿，发布时带
+    `base_release_id` + `page_destinations: {visit: {destination: exhibit}}`；
+    所据版号填错或填不存在的页都会 409，草稿与生效版照留。
+12. 再扫同一链接 → 自动跳到新版 `exhibit` 页，链接本身没变。
+13. 发布撤下展览页的版本（不提交去向）→ 旧链接 409 `retired`；再发布一个
+    同名 `exhibit` 重现的版本，链接仍是 `retired`（停用粘性）。
+14. 退回到改名前的版本，扫码按目标版自己的发布链找回原页；再发新版并从退回
+    目标接续，链接跟到新页。在被退回侧支上领的链接则返回 409 `not_on_chain`。
+
 也可以直接跑脚本（需要空库）：
 
 ```bash
@@ -111,6 +178,11 @@ SQLite 连接**，靠 `BEGIN IMMEDIATE` 互斥（与多副本部署等价），�
 发布、退回，断言每个已启用机型的每个语种在结束时都能取到文案，且恰好一个
 生效版。含多进程（`forkserver`）用例。
 
+固定链接用例在 `tests/test_links.py`（HTTP 全链路）与 `tests/test_links_chain.py`
+（发布链纯逻辑）：覆盖改名/停用/同名沿用、所据版号与页面校验拒绝、停用粘性、
+多跳改名、退回后按目标版链找页、退回后另发新版接续、侧支链接 `not_on_chain`，
+以及旧库无发布链记录时各版本作为独立起点的自动迁移。
+
 ## 设计取舍
 
 - 语种使用规范化的 BCP-47 风格小写标签（`zh`、`zh-hant`、`en`），不做同义词合并；
@@ -119,3 +191,10 @@ SQLite 连接**，靠 `BEGIN IMMEDIATE` 互斥（与多副本部署等价），�
   服务端不编造参数值。
 - 未启用的机型不能取文案；只要在 `required_languages` 里的语种才允许请求。
 - 已发布版本不可改，只能新建草稿或退回，保证历史版本可追溯。
+- 固定链接只存「起始版本 + 页名」，不缓存页面内容；每次扫码都从当前生效版
+  取文案，因此去向与文案永远来自同一个生效版，不会出现指向旧文案的链接。
+- 发布链通过 `releases.parent_id` 表达，退回不重写父指针，所以“退回后另发新版”
+  自然接在退回目标之后；侧支上领取的链接在链切换后可确定性地判定为
+  `not_on_chain`，而不是猜测同名页。
+- 页去向在发布时一次性物化为 `page_map`，历史发布版即不可变，重放链遍历不需要
+  额外的规则推断；停用以 `null` 落库，遍历时一旦命中即终止，保证停用粘性。

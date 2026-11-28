@@ -11,7 +11,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from .models import CopySubmission, ModelDeclaration
+from .links import (
+    ACTIVE,
+    NOT_ON_CHAIN,
+    PAGE_MISSING,
+    RETIRED,
+    ChainRelease,
+    build_page_map,
+    trace_link,
+)
+from .models import CopySubmission, LinkRequest, ModelDeclaration, PublishPlan
 from .resolver import (
     Resolution,
     resolve_language,
@@ -39,12 +48,35 @@ CREATE TABLE IF NOT EXISTS releases (
     status         TEXT NOT NULL CHECK (status IN ('draft', 'published')),
     active         INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)),
     created_at     TEXT NOT NULL,
-    published_at   TEXT
+    published_at   TEXT,
+    parent_id      INTEGER REFERENCES releases(id),
+    page_map       TEXT,
+    page_map_base  INTEGER REFERENCES releases(id)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS releases_one_active
     ON releases(active) WHERE active = 1;
+
+CREATE TABLE IF NOT EXISTS links (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_release_id  INTEGER NOT NULL REFERENCES releases(id),
+    page               TEXT NOT NULL,
+    note               TEXT,
+    created_at         TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS links_origin ON links(origin_release_id);
 """
+
+# Columns added after the first schema version.  Databases created by older
+# builds lack them; ALTER TABLE ADD COLUMN fills every existing row with NULL,
+# which is exactly the "legacy release without chain records" state: each such
+# release is treated as an independent chain root.
+_ADDED_COLUMNS = (
+    ("releases", "parent_id", "INTEGER REFERENCES releases(id)"),
+    ("releases", "page_map", "TEXT"),
+    ("releases", "page_map_base", "INTEGER REFERENCES releases(id)"),
+)
 
 
 class NotFound(LookupError):
@@ -111,6 +143,9 @@ class ReleaseRecord:
     active: bool
     created_at: str
     published_at: str | None
+    parent_id: int | None = None
+    page_map: dict[str, str | None] | None = None
+    page_map_base: int | None = None
 
     def as_dict(self, *, include_copy: bool = True) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -125,10 +160,34 @@ class ReleaseRecord:
             "active": self.active,
             "created_at": self.created_at,
             "published_at": self.published_at,
+            "parent_id": self.parent_id,
+            "page_map": self.page_map,
+            "page_map_base": self.page_map_base,
         }
         if include_copy:
             data["copy"] = self.copy
         return data
+
+
+@dataclass(frozen=True)
+class LinkRecord:
+    """A fixed page link minted against one active release."""
+
+    id: int
+    origin_release_id: int
+    page: str
+    note: str | None
+    created_at: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "origin_release_id": self.origin_release_id,
+            "page": self.page,
+            "note": self.note,
+            "created_at": self.created_at,
+            "url_path": f"/api/links/{self.id}/resolve",
+        }
 
 
 class Store:
@@ -186,6 +245,18 @@ class Store:
             if self.path != ":memory:":
                 conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(releases)").fetchall()
+        }
+        for table, column, declaration in _ADDED_COLUMNS:
+            if column not in existing:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+                )
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -241,6 +312,9 @@ class Store:
             active=bool(row["active"]),
             created_at=row["created_at"],
             published_at=row["published_at"],
+            parent_id=row["parent_id"],
+            page_map=json.loads(row["page_map"]) if row["page_map"] is not None else None,
+            page_map_base=row["page_map_base"],
         )
 
     def _get_model(self, conn: sqlite3.Connection, key: str) -> ModelRecord:
@@ -514,7 +588,9 @@ class Store:
             "reason": "候补链中没有各页齐全且占位符可填的语种",
         }
 
-    def publish_release(self, release_id: int) -> ReleaseRecord:
+    def publish_release(
+        self, release_id: int, plan: PublishPlan | None = None
+    ) -> ReleaseRecord:
         with self._transaction() as conn:
             release = self._get_release(conn, release_id)
             if release.status != "draft":
@@ -522,7 +598,10 @@ class Store:
                     f"发布版 {release_id} 不是草稿（当前 {release.status}）",
                     {"release": release_id},
                 )
-            return self._activate_checked(conn, release, reverted=False)
+            chain_fields = self._validate_publish_plan(conn, release, plan)
+            return self._activate_checked(
+                conn, release, reverted=False, chain_fields=chain_fields
+            )
 
     def rollback_to(self, release_id: int) -> ReleaseRecord:
         """Re-activate an earlier published release.
@@ -546,8 +625,106 @@ class Store:
                 )
             return self._activate_checked(conn, release, reverted=True)
 
+    def _validate_publish_plan(
+        self,
+        conn: sqlite3.Connection,
+        draft: ReleaseRecord,
+        plan: PublishPlan | None,
+    ) -> dict[str, Any]:
+        """Validate the optional page-destination plan for a publish.
+
+        Returns the chain columns to store on the new release.  A refused
+        plan raises :class:`Conflict`; the caller's transaction rolls back,
+        leaving the draft and the active release untouched.
+
+        A plan (with destinations) is optional.  When no plan is supplied,
+        every old page keeps the same key if the draft still contains it and
+        is retired otherwise.  Supplying destinations requires a base release
+        id, and that id must equal the currently active release.
+        """
+        active = self._active_release(conn)
+        explicit = (
+            {page: item.destination for page, item in plan.page_destinations.items()}
+            if plan is not None
+            else {}
+        )
+        base_id = plan.base_release_id if plan is not None else None
+        if active is None:
+            if base_id is not None:
+                raise Conflict(
+                    "当前没有生效的发布版，属于首次发布，不能填写所据版号",
+                    {"code": "invalid_base", "base_release_id": base_id},
+                )
+            if explicit:
+                raise Conflict(
+                    "首次发布没有旧页可指定去向，请清空 page_destinations",
+                    {"code": "invalid_base"},
+                )
+            return {"parent_id": None, "page_map": None, "page_map_base": None}
+
+        if base_id is not None and base_id != active.id:
+            raise Conflict(
+                f"所据版号 {base_id} 与当前生效版 {active.id} 不符，"
+                "拒绝发布；草稿与生效版均保留",
+                {
+                    "code": "base_mismatch",
+                    "base_release_id": base_id,
+                    "active_release": active.id,
+                },
+            )
+        if explicit and base_id is None:
+            raise Conflict(
+                "提交旧页去向时必须附所据版号 base_release_id"
+                f"（当前生效版为 {active.id}）",
+                {"code": "base_required", "active_release": active.id},
+            )
+
+        unknown_sources = sorted(set(explicit) - set(active.pages))
+        if unknown_sources:
+            raise Conflict(
+                f"所据版 {active.id} 中不存在页面："
+                + "、".join(unknown_sources)
+                + "；拒绝发布，草稿与生效版均保留",
+                {
+                    "code": "unknown_source_page",
+                    "base_release": active.id,
+                    "unknown_pages": unknown_sources,
+                },
+            )
+        unknown_destinations = sorted(
+            destination
+            for destination in explicit.values()
+            if destination is not None and destination not in draft.pages
+        )
+        if unknown_destinations:
+            raise Conflict(
+                "新发布版草稿中不存在目标页面："
+                + "、".join(unknown_destinations)
+                + "；拒绝发布，草稿与生效版均保留",
+                {
+                    "code": "unknown_destination_page",
+                    "release": draft.id,
+                    "unknown_pages": unknown_destinations,
+                },
+            )
+        page_map = build_page_map(
+            base_pages=active.pages,
+            draft_pages=draft.pages,
+            explicit=explicit,
+        )
+        return {
+            "parent_id": active.id,
+            "page_map": page_map,
+            "page_map_base": active.id,
+        }
+
     def _activate_checked(
-        self, conn: sqlite3.Connection, release: ReleaseRecord, *, reverted: bool
+        self,
+        conn: sqlite3.Connection,
+        release: ReleaseRecord,
+        *,
+        reverted: bool,
+        chain_fields: dict[str, Any] | None = None,
     ) -> ReleaseRecord:
         models = [
             self._model_from_row(row)
@@ -592,13 +769,34 @@ class Store:
             )
         now = _now()
         conn.execute("UPDATE releases SET active = 0 WHERE active = 1")
-        conn.execute(
-            """UPDATE releases
-               SET status = 'published', active = 1,
-                   published_at = COALESCE(published_at, ?)
-               WHERE id = ?""",
-            (now, release.id),
-        )
+        if chain_fields is not None:
+            # A fresh publish attaches the release to the chain that was
+            # active when the plan was validated.  Rollbacks pass no chain
+            # fields, so they never rewrite publication history.
+            conn.execute(
+                """UPDATE releases
+                   SET status = 'published', active = 1,
+                       published_at = COALESCE(published_at, ?),
+                       parent_id = ?, page_map = ?, page_map_base = ?
+                   WHERE id = ?""",
+                (
+                    now,
+                    chain_fields["parent_id"],
+                    None
+                    if chain_fields["page_map"] is None
+                    else _dumps(chain_fields["page_map"]),
+                    chain_fields["page_map_base"],
+                    release.id,
+                ),
+            )
+        else:
+            conn.execute(
+                """UPDATE releases
+                   SET status = 'published', active = 1,
+                       published_at = COALESCE(published_at, ?)
+                   WHERE id = ?""",
+                (now, release.id),
+            )
         return self._get_release(conn, release.id)
 
     # ------------------------------------------------------------------ enable
@@ -727,4 +925,202 @@ class Store:
                 "language": language,
                 "fallback_used": resolution.fallback_used,
                 "pages": pages,
+            }
+
+    # ------------------------------------------------------------------- links
+    def _link_from_row(self, row: sqlite3.Row) -> LinkRecord:
+        return LinkRecord(
+            id=row["id"],
+            origin_release_id=row["origin_release_id"],
+            page=row["page"],
+            note=row["note"],
+            created_at=row["created_at"],
+        )
+
+    def _get_link(self, conn: sqlite3.Connection, link_id: int) -> LinkRecord:
+        row = conn.execute(
+            "SELECT * FROM links WHERE id = ?", (link_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFound(f"link {link_id} not found")
+        return self._link_from_row(row)
+
+    def create_link(self, request: LinkRequest) -> LinkRecord:
+        """Mint a fixed link for a page of the currently active release."""
+        with self._transaction() as conn:
+            active = self._active_release(conn)
+            if active is None:
+                raise Conflict(
+                    "当前没有生效的发布版，无法领取固定页链接",
+                    {"code": "no_active_release"},
+                )
+            if request.page not in active.pages:
+                raise NotFound(
+                    f"生效版 {active.id} 中不存在页面 {request.page!r}，"
+                    "无法领取该页的固定链接"
+                )
+            now = _now()
+            cursor = conn.execute(
+                """INSERT INTO links
+                   (origin_release_id, page, note, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (active.id, request.page, request.note, now),
+            )
+            return self._get_link(conn, int(cursor.lastrowid))
+
+    def list_links(self) -> list[LinkRecord]:
+        with self._snapshot() as conn:
+            rows = conn.execute(
+                "SELECT * FROM links ORDER BY id"
+            ).fetchall()
+        return [self._link_from_row(row) for row in rows]
+
+    def get_link(self, link_id: int) -> LinkRecord:
+        with self._snapshot() as conn:
+            return self._get_link(conn, link_id)
+
+    @staticmethod
+    def _chain_view(release: ReleaseRecord) -> ChainRelease:
+        return ChainRelease(
+            id=release.id,
+            pages=release.pages,
+            parent_id=release.parent_id,
+            page_map=release.page_map,
+        )
+
+    def _load_chain(
+        self, conn: sqlite3.Connection
+    ) -> tuple[ReleaseRecord | None, dict[int, ReleaseRecord]]:
+        active = self._active_release(conn)
+        rows = conn.execute("SELECT * FROM releases ORDER BY id").fetchall()
+        releases = {row["id"]: self._release_from_row(row) for row in rows}
+        return active, releases
+
+    def link_state(self, link_id: int) -> dict[str, Any]:
+        """Current chain state of a link (for inspection endpoints)."""
+        with self._snapshot() as conn:
+            link = self._get_link(conn, link_id)
+            active, releases = self._load_chain(conn)
+            if active is None:
+                return {
+                    "link": link.as_dict(),
+                    "active_release": None,
+                    "state": NOT_ON_CHAIN,
+                    "page": None,
+                }
+            trace = trace_link(
+                origin_release_id=link.origin_release_id,
+                origin_page=link.page,
+                active_release_id=active.id,
+                lookup=lambda rid: self._chain_view(releases[rid]),
+            )
+            return {
+                "link": link.as_dict(),
+                "active_release": active.id,
+                "state": trace.status,
+                "page": trace.page,
+            }
+
+    def resolve_link(
+        self, link_id: int, model_key: str, target_language: str
+    ) -> dict[str, Any]:
+        """Resolve a scanned fixed link for an enabled kiosk model.
+
+        Page destination and copy always come from the same active release;
+        the language is chosen by the whole-workflow fallback rules used for
+        ``/kiosk/{key}/copy``.
+        """
+        with self._snapshot() as conn:
+            link = self._get_link(conn, link_id)
+            model = self._get_model(conn, model_key)
+            if not model.enabled:
+                raise Conflict(
+                    f"机型 {model_key} 未启用，无法解析固定链接",
+                    {"model": model_key, "reason": "model_disabled"},
+                )
+            active, releases = self._load_chain(conn)
+            if active is None:
+                raise Conflict(
+                    "当前没有生效的发布版，无法解析固定链接",
+                    {"model": model_key, "reason": "no_active_release"},
+                )
+            if target_language not in model.required_languages:
+                raise Conflict(
+                    f"机型 {model_key} 申报支持的语种为 "
+                    + "、".join(model.required_languages)
+                    + f"，不支持 {target_language}",
+                    {
+                        "model": model_key,
+                        "reason": "unsupported_language",
+                        "supported_languages": list(model.required_languages),
+                    },
+                )
+            trace = trace_link(
+                origin_release_id=link.origin_release_id,
+                origin_page=link.page,
+                active_release_id=active.id,
+                lookup=lambda rid: self._chain_view(releases[rid]),
+            )
+            if trace.status == NOT_ON_CHAIN:
+                raise Conflict(
+                    f"链接 {link_id} 的起始版本 {link.origin_release_id} 不在"
+                    f"当前生效版 {active.id} 的发布链上，无对应页",
+                    {
+                        "reason": NOT_ON_CHAIN,
+                        "link_id": link_id,
+                        "origin_release_id": link.origin_release_id,
+                        "active_release": active.id,
+                    },
+                )
+            if trace.status == RETIRED:
+                raise Conflict(
+                    f"链接 {link_id} 指向的页面已在发布链上停用",
+                    {
+                        "reason": RETIRED,
+                        "link_id": link_id,
+                        "origin_release_id": link.origin_release_id,
+                        "origin_page": link.page,
+                        "active_release": active.id,
+                    },
+                )
+            if trace.status != ACTIVE or trace.page is None:
+                raise Conflict(
+                    f"链接 {link_id} 在当前生效版 {active.id} 上无对应页",
+                    {
+                        "reason": PAGE_MISSING,
+                        "link_id": link_id,
+                        "active_release": active.id,
+                    },
+                )
+            page = trace.page
+            resolution = resolve_language(
+                pages=active.pages,
+                copy=active.copy,
+                fallback_order=active.fallback_order,
+                page_params=model.page_params,
+                target_language=target_language,
+            )
+            if resolution.resolved_language is None:
+                raise Unserviceable(
+                    f"机型 {model_key} 的 {target_language} 当前无可用文案",
+                    {
+                        "model": model_key,
+                        "release": active.id,
+                        "languages": [self._failure_payload(resolution)],
+                    },
+                )
+            language = resolution.resolved_language
+            return {
+                "link_id": link.id,
+                "model": model.key,
+                "model_name": model.name,
+                "release": active.id,
+                "origin_release_id": link.origin_release_id,
+                "origin_page": link.page,
+                "page": page,
+                "page_index": active.pages.index(page) + 1,
+                "text": active.copy[page][language],
+                "requested_language": target_language,
+                "language": language,
+                "fallback_used": resolution.fallback_used,
             }

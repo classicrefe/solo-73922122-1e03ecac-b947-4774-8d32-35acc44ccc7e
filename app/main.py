@@ -7,11 +7,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Query, Request
+from fastapi import APIRouter, Body, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .models import CopySubmission, ModelDeclaration
+from .models import CopySubmission, LinkRequest, ModelDeclaration, PublishPlan
 from .store import Conflict, NotFound, Store, Unserviceable
 from .templates import normalize_language
 
@@ -38,7 +38,11 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "顺序找到首个各页齐全、且所有占位符在该机型对应页都能填上的"
             "语种，整套流程使用该语种。\n\n"
             "启用机型和发布新文案都会整批校验：不满足时拒绝写入并说明"
-            "不能服务的机型与语种，旧发布版继续生效。"
+            "不能服务的机型与语种，旧发布版继续生效。\n\n"
+            "固定页链接（二维码）在领取时记住当时的生效版与页名；新版发布"
+            "接在当时生效版之后形成发布链，并记录旧页到新页的去向。扫码时"
+            "沿发布链找到当前生效版上的对应页与实际语种；停用具有粘性，"
+            "起始版本不在当前发布链上时提示无对应页。"
         ),
         lifespan=lifespan,
     )
@@ -160,9 +164,20 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         return store(request).preview_submission(submission)
 
-    @router.post("/releases/{release_id}/publish", summary="发布草稿")
-    def publish_release(release_id: int, request: Request) -> dict[str, Any]:
-        release = store(request).publish_release(release_id)
+    @router.post(
+        "/releases/{release_id}/publish",
+        summary="发布草稿（可随发布提交旧页去向与所据版号）",
+    )
+    def publish_release(
+        release_id: int,
+        request: Request,
+        plan: PublishPlan | None = Body(
+            default=None,
+            description="发布计划：所据版号须等于当前生效版；旧页去向可指定"
+            "新页或停用。未指定去向的旧页同名沿用，找不到则停用",
+        ),
+    ) -> dict[str, Any]:
+        release = store(request).publish_release(release_id, plan)
         return {"release": release.as_dict(include_copy=False), "active": True}
 
     @router.post(
@@ -199,6 +214,50 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 content={"detail": str(exc), "code": "validation_error"},
             )
         return store(request).kiosk_copy(key, target)
+
+    # ------------------------------------------------------------------ links
+    @router.post(
+        "/links",
+        status_code=201,
+        summary="为生效版的某个页面领取固定链接（可印成二维码）",
+    )
+    def create_link(payload: LinkRequest, request: Request) -> dict[str, Any]:
+        link = store(request).create_link(payload)
+        return {"link": link.as_dict()}
+
+    @router.get("/links", summary="列出全部固定链接")
+    def list_links(request: Request) -> list[dict[str, Any]]:
+        return [link.as_dict() for link in store(request).list_links()]
+
+    @router.get("/links/{link_id}", summary="查看固定链接及其当前链上状态")
+    def get_link(link_id: int, request: Request) -> dict[str, Any]:
+        return store(request).link_state(link_id)
+
+    @router.get(
+        "/links/{link_id}/resolve",
+        summary="扫码解析：按机型与目标语种返回对应页和实际语种",
+    )
+    def resolve_link(
+        link_id: int,
+        request: Request,
+        model: str = Query(
+            ..., description="终端机型 key，例如 kiosk-2024", examples=["kiosk-2024"]
+        ),
+        language: str = Query(
+            ...,
+            description="终端目标语种，例如 zh、en、ja、zh-Hant",
+            examples=["zh"],
+        ),
+    ) -> dict[str, Any]:
+        try:
+            target = normalize_language(language, field="language")
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": str(exc), "code": "validation_error"},
+            )
+        key = model.strip().lower()
+        return store(request).resolve_link(link_id, key, target)
 
     app.include_router(router)
     return app

@@ -103,6 +103,83 @@ class ModelDeclaration(BaseModel):
         return result
 
 
+class PageDestination(BaseModel):
+    """Where one old page goes when a new release is published.
+
+    ``destination`` is the page key in the new release, or ``null`` to
+    retire the old page (its links stay permanently retired on this chain).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    destination: str | None = Field(
+        description="新发布版中的页面 key；null 表示停用该旧页",
+    )
+
+    @field_validator("destination")
+    @classmethod
+    def _validate_destination(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_page_key(value)
+
+
+class PublishPlan(BaseModel):
+    """Optional body of POST /releases/{id}/publish.
+
+    The librarian declares the destinations of old pages and the release
+    whose pages the plan is based on.  When ``base_release_id`` does not
+    match the currently active release, or a referenced page does not exist
+    in the stated release, the publish is refused and nothing is changed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_release_id: int | None = Field(
+        default=None,
+        description="所据版号：提交旧页去向时必填，且须等于当前生效版；"
+        "首次发布时须留空",
+    )
+    page_destinations: dict[str, PageDestination] = Field(
+        default_factory=dict,
+        description="旧页 -> 去向（新页 key 或 null 停用）；未列出的旧页"
+        "同名沿用、找不到则停用",
+    )
+
+    @field_validator("page_destinations")
+    @classmethod
+    def _validate_destinations(
+        cls, values: dict[str, PageDestination]
+    ) -> dict[str, PageDestination]:
+        result: dict[str, PageDestination] = {}
+        for source, item in values.items():
+            validate_page_key(source)
+            result[source] = item
+        return result
+
+
+class LinkRequest(BaseModel):
+    """Mint a fixed link for one page of the active release."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page: str = Field(description="生效版中的页面 key")
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("page")
+    @classmethod
+    def _validate_page(cls, value: str) -> str:
+        return validate_page_key(value)
+
+    @field_validator("note")
+    @classmethod
+    def _validate_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        note = value.strip()
+        return note or None
+
+
 class CopySubmission(BaseModel):
     """A complete copy release submitted by a librarian.
 
